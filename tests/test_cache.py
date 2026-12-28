@@ -1,692 +1,429 @@
-"""Tests for IncrCache."""
+"""The cache against a real ArcticDB (LMDB) store and a scripted source."""
 
 import datetime
 import random
-from unittest.mock import MagicMock, patch
-from zoneinfo import ZoneInfo
+import zoneinfo
 
-import numpy as np
+import arcticdb
 import pandas as pd
 import pytest
 
 from arctic_incr_cache import IncrCache
+from arctic_incr_cache import cache as cache_mod
 
-_UTC = ZoneInfo("UTC")
-_NY = ZoneInfo("America/New_York")
-
-# ── helpers ──────────────────────────────────────────────────────
-
-
-def _daily_df(start, n, value_start=100):
-    dates = pd.date_range(start=start, periods=n, freq="D", tz=_UTC)
-    return pd.DataFrame({"value": range(value_start, value_start + n)}, index=dates)
+NY = zoneinfo.ZoneInfo("America/New_York")
+D = datetime.date
 
 
-def _intraday_df(start, n):
-    times = pd.date_range(start=start, periods=n, freq="1min", tz=_UTC)
-    return pd.DataFrame({"price": range(n)}, index=times)
+class Source:
+    """Serves what *index* holds in the asked range, and records every ask."""
+
+    def __init__(self, index: pd.DatetimeIndex):
+        self.bars = pd.DataFrame(
+            {"c": range(len(index))}, index=index.rename("t"), dtype=float
+        )
+        self.asks: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+
+    def __call__(self, symbol, start, end):  # noqa: ARG002
+        self.asks.append((start, end))
+        return self.bars.loc[start:end]
+
+    def asked(self):
+        """The asks since the last call, as date pairs."""
+        asks, self.asks = self.asks, []
+        return [(a.date(), b.date()) for a, b in asks]
 
 
-def _sessions(days, per_day):
-    """*days* trading sessions of *per_day* minute bars, from 09:30."""
-    return pd.concat(
-        [
-            _intraday_df(day + pd.Timedelta(hours=9, minutes=30), per_day)
-            for day in pd.bdate_range("2024-01-01", periods=days, tz=_UTC)
-        ]
+def days(start, end) -> pd.DatetimeIndex:
+    return pd.bdate_range(start, end, tz=NY)
+
+
+def freeze(monkeypatch, now: str) -> None:
+    class Frozen(pd.Timestamp):
+        @classmethod
+        def now(cls, tz=None):
+            return pd.Timestamp(now, tz=NY).tz_convert(tz)
+
+    monkeypatch.setattr(cache_mod.pd, "Timestamp", Frozen)
+
+
+@pytest.fixture(autouse=True)
+def writes_inline(monkeypatch):
+    class Inline:
+        def __init__(self, target, daemon):
+            assert daemon
+            self.start = target
+
+    monkeypatch.setattr(cache_mod.threading, "Thread", Inline)
+
+
+@pytest.fixture
+def lib(tmp_path):
+    return arcticdb.Arctic(f"lmdb://{tmp_path}").get_library(
+        "bars", create_if_missing=True
     )
 
 
-def _windowed_read(df):
-    """A ``lib.read`` that honours ``date_range``, as ArcticDB does."""
-    return lambda _symbol, date_range: MagicMock(
-        data=df.loc[(df.index >= date_range[0]) & (df.index <= date_range[1])]
-    )
+@pytest.fixture
+def make(lib):
+    def _make(source, **kw):
+        return IncrCache(lib, source, get_tz=lambda _symbol: NY, **kw)
+
+    return _make
 
 
-def _span_days(df):
-    """Calendar days in the frame's own inclusive span."""
-    return (df.index[-1].date() - df.index[0].date()).days + 1
+class TestWhatIsAsked:
+    def test_a_first_read_asks_once_and_a_repeat_asks_nothing(self, make):
+        source = Source(days("2024-01-01", "2024-06-28"))
+        cache = make(source)
+
+        first = cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+        again = cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+
+        assert source.asked() == [(D(2024, 3, 1), D(2024, 3, 29))]
+        pd.testing.assert_frame_equal(first, again, check_freq=False)
+        assert first.index[0].date() == D(2024, 3, 1) and len(first) == 21
+
+    def test_a_later_end_asks_only_for_the_tail(self, make):
+        source = Source(days("2024-01-01", "2024-06-28"))
+        cache = make(source)
+        cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+        source.asked()
+
+        got = cache.get("S", D(2024, 3, 1), D(2024, 4, 5))
+
+        assert source.asked() == [(D(2024, 3, 29), D(2024, 4, 5))]
+        assert len(got) == 26
+
+    def test_a_read_far_from_the_tail_leaves_no_silent_gap(self, make):
+        """A one-day read used to be stored as if it adjoined the old tail."""
+        source = Source(days("2024-01-01", "2024-12-31"))
+        cache = make(source)
+        cache.get("S", D(2024, 1, 1), D(2024, 6, 28))
+        cache.get("S", D(2024, 8, 30), D(2024, 8, 30))
+        source.asked()
+
+        got = cache.get("S", D(2024, 1, 1), D(2024, 8, 30))
+
+        assert source.asked() == [(D(2024, 6, 28), D(2024, 8, 30))]
+        assert list(got.index) == list(days("2024-01-01", "2024-08-30"))
+
+    def test_a_start_before_the_first_bar_is_not_asked_again_at_once(self, make):
+        """A recent listing: the source has nothing older, however often asked."""
+        source = Source(days("2024-05-01", "2024-06-28"))
+        cache = make(source)
+
+        cache.get("S", D(2023, 1, 2), D(2024, 6, 28))
+        cache.get("S", D(2023, 1, 2), D(2024, 6, 28))
+        got = cache.get("S", D(2023, 1, 2), D(2024, 6, 28))
+
+        assert len(source.asked()) == 1
+        assert got.index[0].date() == D(2024, 5, 1)
+
+    def test_an_answer_without_a_single_bar_proves_nothing(self, make):
+        """A source that fails quietly must not leave a stub behind: the next
+        read would get the last days only and take them for the history."""
+        source = Source(days("2024-01-01", "2024-06-28"))
+        full, source.bars = source.bars, source.bars.iloc[:0]
+        cache = make(source)
+        assert cache.get("S", D(2024, 1, 1), D(2024, 6, 28)).empty
+        source.bars = full
+
+        assert len(cache.get("S", D(2024, 1, 1), D(2024, 6, 28))) == len(full)
+
+    def test_a_bare_empty_frame_is_an_empty_answer(self, make, lib):
+        """What an adapter returns for a holiday: no columns, no DatetimeIndex."""
+        cache = make(lambda *_: pd.DataFrame())
+        assert cache.get("S", D(2024, 7, 4), D(2024, 7, 4)).empty
+
+        lib.write("S", Source(days("2024-07-01", "2024-07-03")).bars)
+        assert len(cache.get("S", D(2024, 7, 1), D(2024, 7, 5))) == 3
+
+    def test_a_bar_that_turns_up_ends_its_absence(self, make):
+        """Whether or not it could be stored."""
+        source = Source(days("2024-03-04", "2024-03-08"))
+        full, source.bars = source.bars, source.bars.iloc[:1]
+        cache = make(source, writable=lambda: False)
+        cache.get("S", D(2024, 3, 4), D(2024, 3, 5))
+        source.bars = full
+
+        assert len(cache.get("S", D(2024, 3, 4), D(2024, 3, 8))) == 5
+        assert len(cache.get("S", D(2024, 3, 5), D(2024, 3, 5))) == 1
+
+    def test_old_absence_is_asked_again_once_it_expires(self, make, monkeypatch):
+        """Absence is remembered, never recorded: the source may have hiccuped."""
+        source = Source(days("2024-05-01", "2024-06-28"))
+        cache = make(source)
+        cache.get("S", D(2024, 1, 1), D(2024, 6, 28))
+        source.asked()
+        source.bars = Source(days("2024-01-01", "2024-06-28")).bars
+
+        clock = cache_mod.time.monotonic() + IncrCache.ABSENT_TTL + 1
+        monkeypatch.setattr(cache_mod.time, "monotonic", lambda: clock)
+        got = cache.get("S", D(2024, 1, 1), D(2024, 6, 28))
+
+        assert source.asked() == [(D(2024, 1, 1), D(2024, 5, 1))]
+        assert list(got.index) == list(days("2024-01-01", "2024-06-28"))
+
+    def test_a_recent_absence_is_asked_every_time(self, make, monkeypatch):
+        """The source is late with yesterday's bar; it must land once it exists."""
+        freeze(monkeypatch, "2024-06-28 00:05")
+        source = Source(days("2024-06-03", "2024-06-26"))
+        cache = make(source)
+        cache.get("S", D(2024, 6, 3), D(2024, 6, 27))
+        source.bars = Source(days("2024-06-03", "2024-06-27")).bars
+
+        got = cache.get("S", D(2024, 6, 3), D(2024, 6, 27))
+
+        assert got.index[-1].date() == D(2024, 6, 27)
+
+    def test_a_hole_inside_an_answer_is_the_sources_truth(self, make):
+        """No refetch loop: what lies between two answered bars was answered."""
+        source = Source(
+            days("2011-01-03", "2011-03-01").union(days("2021-01-04", "2021-03-01"))
+        )
+        cache = make(source)
+        cache.get("S", D(2011, 1, 3), D(2021, 3, 1))
+        cache.get("S", D(2011, 1, 3), D(2021, 3, 1))
+
+        assert len(source.asked()) == 1
+
+    def test_rows_nobody_vouches_for_are_asked_about(self, make, lib):
+        """Another writer's rows, or a store from before coverage was recorded."""
+        source = Source(days("2024-03-01", "2024-03-29"))
+        lib.write("S", source.bars.iloc[::2] + 100)
+        cache = make(source)
+
+        got = cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+        cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+
+        assert len(source.asked()) == 1
+        pd.testing.assert_frame_equal(got, source.bars, check_freq=False)
+
+    @pytest.mark.parametrize("seed", range(6))
+    def test_any_order_of_reads_answers_like_the_source(self, make, seed):
+        rng = random.Random(seed)
+        every = days("2024-01-01", "2024-12-31")
+        source = Source(pd.DatetimeIndex([day for day in every if rng.random() > 0.1]))
+        cache = make(source)
+
+        for _ in range(25):
+            a, b = sorted(rng.sample(range(366), 2))
+            start = D(2024, 1, 1) + datetime.timedelta(days=a)
+            end = D(2024, 1, 1) + datetime.timedelta(days=b)
+            got = cache.get("S", start, end)
+            want = source.bars.loc[str(start) : str(end)]
+            assert list(got.index) == list(want.index)
+            assert list(got.get("c", [])) == list(want["c"])
 
 
-def _gapless(_, df):
-    """Continuity hook for the daily fixtures: every calendar day in the
-    frame's span must be present, no slack."""
-    return len(df) < _span_days(df)
+class TestWhatIsStored:
+    def test_a_bar_still_forming_is_served_and_not_stored(self, make, lib, monkeypatch):
+        freeze(monkeypatch, "2024-06-28 11:00")
+        source = Source(days("2024-06-03", "2024-06-28"))
+
+        got = make(source).get("S", D(2024, 6, 3))
+
+        assert got.index[-1].date() == D(2024, 6, 28)
+        assert lib.read("S").data.index[-1].date() == D(2024, 6, 27)
+
+    def test_the_last_minute_is_forming_until_its_width_has_passed(
+        self, make, lib, monkeypatch
+    ):
+        freeze(monkeypatch, "2024-06-28 10:00:30")
+        source = Source(
+            pd.date_range("2024-06-28 09:30", "2024-06-28 10:00", freq="min", tz=NY)
+        )
+
+        got = make(source, bar_minutes=1).get("S", D(2024, 6, 28))
+
+        assert got.index[-1] == pd.Timestamp("2024-06-28 10:00", tz=NY)
+        assert lib.read("S").data.index[-1] == pd.Timestamp("2024-06-28 09:59", tz=NY)
+
+    def test_a_bar_that_finishes_while_the_source_answers_is_not_stored(
+        self, make, lib, monkeypatch
+    ):
+        """The answer caught it half-done, however late the answer lands."""
+        freeze(monkeypatch, "2024-06-28 10:00:30")
+        source = Source(
+            pd.date_range("2024-06-28 09:30", "2024-06-28 10:00", freq="min", tz=NY)
+        )
+
+        def slow(symbol, start, end):
+            answer = source(symbol, start, end)
+            freeze(monkeypatch, "2024-06-28 10:01:01")
+            return answer
+
+        make(slow, bar_minutes=1).get("S", D(2024, 6, 28))
+
+        assert lib.read("S").data.index[-1] == pd.Timestamp("2024-06-28 09:59", tz=NY)
+
+    def test_the_last_answer_of_one_read_is_the_one_stored(self, make, lib):
+        """Two gaps share a covered bar, and the source revises it in between."""
+        source = Source(days("2024-03-04", "2024-03-06"))
+        cache = make(source)
+        cache.get("S", D(2024, 3, 5), D(2024, 3, 5))
+        prices = iter([110.0, 100.0])
+
+        def revising(symbol, start, end):
+            source.bars.loc["2024-03-05", "c"] = next(prices)
+            return source(symbol, start, min(end, pd.Timestamp("2024-03-05", tz=NY)))
+
+        source.bars.loc["2024-03-05", "c"] = 100.0
+        lib.update(
+            "S",
+            source.bars.loc["2024-03-05":"2024-03-05"],
+            metadata=lib.read_metadata("S").metadata,
+        )
+        cache._fetch = revising
+        got = cache.get("S", D(2024, 3, 4), D(2024, 3, 6))
+
+        assert got.loc["2024-03-05", "c"].item() == 100.0
+        assert lib.read("S").data.loc["2024-03-05", "c"].item() == 100.0
+
+    def test_a_revised_tail_bar_replaces_the_stored_one(self, make, lib):
+        source = Source(days("2024-03-01", "2024-03-29"))
+        cache = make(source)
+        cache.get("S", D(2024, 3, 1), D(2024, 3, 15))
+        source.bars.loc["2024-03-15", "c"] = -1.0
+
+        got = cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
+
+        assert got.loc["2024-03-15", "c"].item() == -1.0
+        assert lib.read("S").data.loc["2024-03-15", "c"].item() == -1.0
+
+    def test_an_answer_with_nothing_new_writes_nothing(self, make, lib, monkeypatch):
+        """A weekend poll re-asks past Friday and gets Friday back."""
+        freeze(monkeypatch, "2024-06-30 12:00")
+        source = Source(days("2024-06-03", "2024-06-28"))
+        cache = make(source)
+        cache.get("S", D(2024, 6, 3))
+        version = lib.read_metadata("S").version
+
+        cache.get("S", D(2024, 6, 3))
+
+        assert lib.read_metadata("S").version == version
+
+    def test_an_empty_answer_leaves_the_stored_rows_serving(self, make, lib):
+        source = Source(days("2024-03-01", "2024-03-29"))
+        lib.write("S", source.bars)
+        source.bars = source.bars.iloc[:0]
+
+        assert len(make(source).get("S", D(2024, 3, 1), D(2024, 3, 29))) == 21
+
+    def test_a_process_that_may_not_write_serves_and_stores_nothing(self, make, lib):
+        source = Source(days("2024-03-01", "2024-03-29"))
+        cache = make(source, writable=lambda: False)
+
+        assert len(cache.get("S", D(2024, 3, 1), D(2024, 3, 29))) == 21
+        assert not lib.has_symbol("S")
+
+    def test_what_was_not_stored_is_asked_again_in_full(self, make):
+        """Remembered absence must never stand in for rows that were not kept."""
+        source = Source(days("2024-03-04", "2024-03-29"))
+        cache = make(source, writable=lambda: False)
+        cache.get("S", D(2024, 2, 1), D(2024, 3, 29))
+
+        assert len(cache.get("S", D(2024, 2, 1), D(2024, 3, 4))) == 1
+        assert len(cache.get("S", D(2024, 2, 1), D(2024, 3, 29))) == 20
+
+    def test_the_writer_keeps_its_own_symbol_compact(self, make, lib, monkeypatch):
+        monkeypatch.setattr(IncrCache, "COMPACT_EVERY", 8)
+        source = Source(days("2024-01-01", "2024-03-29"))
+        cache = make(source)
+        for day in source.bars.index:
+            cache.get("S", D(2024, 1, 1), day)
+
+        assert lib.compact_data_explain_plan("S").num_row_slices_before <= 8
+        source.asked()
+        cache.get("S", D(2024, 1, 1), D(2024, 3, 29))
+        assert source.asked() == []  # compaction kept the coverage
 
 
-def _make_cache(lib, fetch_data=None, **kw):
-    """Build an IncrCache with a mock library and canned fetch data.
+class TestFailures:
+    def test_a_source_error_reaches_the_caller(self, make, lib):
+        def broken(*_):
+            raise TimeoutError("source")
 
-    Continuity checks stay off unless a test passes ``is_holey`` —
-    fixtures contain legitimate overnight/weekend gaps.
-    """
-    data = fetch_data if fetch_data is not None else pd.DataFrame()
-    kw.setdefault("get_tz", lambda _: _UTC)
-    return IncrCache(lib, MagicMock(return_value=data), cache_ttl=0, **kw)
+        with pytest.raises(TimeoutError):
+            make(broken).get("S", D(2024, 3, 1), D(2024, 3, 29))
+        assert not lib.has_symbol("S")
 
+    def test_an_unreadable_store_costs_a_fetch_not_the_answer(self, make, lib):
+        source = Source(days("2024-03-01", "2024-03-29"))
+        cache = make(source)
 
-# ── fixtures ─────────────────────────────────────────────────────
+        class Dead:
+            def __getattr__(self, name):
+                raise RuntimeError(f"store down: {name}")
 
+        cache._lib = Dead()
 
-@pytest.fixture()
-def lib():
-    mock = MagicMock()
-    mock.has_symbol.return_value = False
-    return mock
+        assert len(cache.get("S", D(2024, 3, 1), D(2024, 3, 29))) == 21
+        assert not lib.has_symbol("S")
 
+    def test_a_failed_write_is_asked_again(self, make, lib, monkeypatch):
+        source = Source(days("2024-03-01", "2024-03-29"))
+        cache = make(source)
+        with monkeypatch.context() as m:
+            m.setattr(type(lib), "update", lambda *_a, **_k: 1 / 0)
+            assert len(cache.get("S", D(2024, 3, 1), D(2024, 3, 29))) == 21
 
-# ── short window / source depth ──────────────────────────────────
+        cache.get("S", D(2024, 3, 1), D(2024, 3, 29))
 
+        assert len(source.asked()) == 2
 
-class TestShortWindow:
-    def test_fresh_but_short_fetches_more(self, lib):
-        """When cache is fresh but has fewer rows than count, fetch to fill."""
-        lib.has_symbol.return_value = True
-        # Cache has 5 rows ending on the requested end date (fresh but short)
-        lib.read.return_value.data = _daily_df("2024-01-11", 5)
-
-        full = _daily_df("2024-01-01", 15)
-        cache = _make_cache(lib, full)
-        result = cache.get("S", end=datetime.date(2024, 1, 15), count=10)
-
-        assert len(result) == 10
-        cache._fetch.assert_called_once()  # type: ignore[union-attr]
-
-    def test_floor_still_fills_stale_right_edge(self, lib):
-        """A floor caps backfill on the left only — a stale right edge still
-        takes the incremental path instead of another full re-fetch."""
-        lib.has_symbol.return_value = True
-        cached = _daily_df("2024-01-11", 5)  # ends Jan 15
-        lib.read.return_value.data = cached
-
-        cache = _make_cache(lib, cached)  # source stays short → floor set
-        cache.get("S", end=datetime.date(2024, 1, 15), count=10)
-
-        fetch_mock: MagicMock = cache._fetch  # type: ignore[assignment]
-        fetch_mock.reset_mock()
-        fetch_mock.return_value = _daily_df("2024-01-15", 6, value_start=500)
-        cache.get("S", end=datetime.date(2024, 1, 20), count=10)
-
-        _, _, call_count = fetch_mock.call_args[0]
-        assert call_count == 6  # gap width, not the full 10-bar window
-
-    def test_floor_backoff_caps_and_reprobes(self, lib):
-        """Floor backoff never turns permanent: past the TTL ladder every
-        expiry re-probes the source, so a floor poisoned by transient
-        empty/short fetches heals instead of freezing the cache short."""
-        lib.has_symbol.return_value = True
-        cached = _daily_df("2024-01-11", 5)
-        lib.read.return_value.data = cached
-
-        cache = _make_cache(lib, cached)  # fetch stays short forever
-        with patch("arctic_incr_cache.cache.time") as mock_time:
-            t = 1_000_000.0
-            for _ in range(5):  # ramps hits well past len(FLOOR_TTLS)
-                mock_time.time.return_value = t
-                cache.get("S", end=datetime.date(2024, 1, 15), count=10)
-                t += IncrCache.FLOOR_TTLS[-1] + 1
-
-        # Every expired floor re-probes — with a permanent floor the
-        # calls after hit 3 would never fetch again.
-        assert cache._fetch.call_count == 5  # type: ignore[union-attr]
-
-
-# ── incremental update ───────────────────────────────────────────
-
-
-class TestIncrementalUpdate:
-    def test_daily_gap_across_dst_spring_forward(self, lib):
-        """Gap calculation uses calendar days, not timedelta, to avoid DST errors."""
-        # 2024-03-10 is US spring forward — midnight-to-midnight is only 23h
-        dates = pd.date_range("2024-03-05", periods=5, freq="D", tz=_NY)
-        cached = pd.DataFrame({"value": range(5)}, index=dates)  # ends Mar 9
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = cached
-
-        # Source honours the overlap contract: last 4 bars include Mar 9
-        # (the cached tail, unchanged) — a source that skipped it would
-        # trigger the discontinuous-fetch gate instead.
-        new_dates = pd.date_range("2024-03-09", periods=4, freq="D", tz=_NY)
-        new = pd.DataFrame({"value": [4, 200, 201, 202]}, index=new_dates)
-        cache = _make_cache(lib, new, get_tz=lambda _: _NY)
-        cache.get("S", end=datetime.date(2024, 3, 12), count=5)
-
-        fetch_mock: MagicMock = cache._fetch  # type: ignore[assignment]
-        _, _, call_count = fetch_mock.call_args[0]
-        assert call_count == 4  # Mar 9 (overlap) + Mar 10, 11, 12
-
-
-# ── bar alignment ────────────────────────────────────────────────
-
-
-class TestBarAlignment:
-    """A clock change makes a wall-clock hour ambiguous or impossible, and
-    flooring reads wall clock."""
+    def test_a_start_past_the_end_raises(self, make):
+        with pytest.raises(ValueError, match="after"):
+            make(Source(days("2024-03-01", "2024-03-29"))).get(
+                "S", D(2024, 3, 29), D(2024, 3, 1)
+            )
 
     @pytest.mark.parametrize(
-        ("fold", "expected"),
-        [(0, "2024-11-03 01:00:00-04:00"), (1, "2024-11-03 01:00:00-05:00")],
+        "index", [pd.RangeIndex(3), pd.date_range("2024-03-01", periods=3)]
     )
-    def test_a_repeated_hour_keeps_its_side(self, lib, fold, expected):
-        cache = _make_cache(lib, bar_minutes=60, get_tz=lambda _: _NY)
-        end = datetime.datetime(2024, 11, 3, 1, 30, tzinfo=_NY, fold=fold)
-
-        aligned = cache._align_bar(cache._resolve_end(end, _NY))
-
-        assert str(aligned) == expected
-
-    def test_a_boundary_in_a_repeated_hour_takes_the_later_instant(self, lib):
-        """A 90-minute bar puts the boundary at 01:30, which happens twice,
-        while the ask at 02:10 is past both.  Taking the first would cut an
-        hour off a window the caller asked for."""
-        cache = _make_cache(lib, bar_minutes=90, get_tz=lambda _: _NY)
-        end = datetime.datetime(2024, 11, 3, 2, 10, tzinfo=_NY)
-
-        aligned = cache._align_bar(cache._resolve_end(end, _NY))
-
-        assert aligned == pd.Timestamp("2024-11-03 06:30", tz=_UTC)
-
-    def test_an_offset_change_without_dst_keeps_its_side(self, lib):
-        """Moscow left DST in 2014 by moving the offset, so both sides of the
-        repeated hour report ``dst() == 0`` and a DST test cannot separate
-        them.  The ask is the earlier side, and must stay there."""
-        tz = ZoneInfo("Europe/Moscow")
-        cache = _make_cache(lib, bar_minutes=60, get_tz=lambda _: tz)
-        end = datetime.datetime(2014, 10, 26, 1, 30, tzinfo=tz, fold=0)
-
-        aligned = cache._align_bar(cache._resolve_end(end, tz))
-
-        assert str(aligned) == "2014-10-26 01:00:00+04:00"
-
-    @pytest.mark.parametrize(
-        ("zone", "day", "expected"),
-        [
-            # Midnight happens twice: the day's own bar carries the first
-            # stamp, and the second is still that day.
-            ("America/Havana", (2024, 11, 3), "2024-11-03 00:00:00-05:00"),
-            # Midnight never happens: the day starts an hour late.
-            ("America/Santiago", (2024, 9, 8), "2024-09-08 01:00:00-03:00"),
-        ],
-    )
-    def test_a_daily_boundary_on_a_midnight_change(self, lib, zone, day, expected):
-        tz = ZoneInfo(zone)
-        cache = _make_cache(lib, get_tz=lambda _, t=tz: t)
-
-        aligned = cache._align_bar(cache._resolve_end(datetime.date(*day), tz))
-
-        assert str(aligned) == expected
-
-    def test_a_skipped_boundary_never_aligns_past_the_ask(self, lib):
-        """Lord Howe shifts by 30 minutes, so an hourly boundary lands inside
-        the skipped half-hour and shifting it forward overshoots the ask."""
-        tz = ZoneInfo("Australia/Lord_Howe")
-        cache = _make_cache(lib, bar_minutes=60, get_tz=lambda _: tz)
-        end = datetime.datetime(2024, 10, 6, 2, 31, tzinfo=tz)
-
-        aligned = cache._align_bar(cache._resolve_end(end, tz))
-
-        assert aligned == pd.Timestamp("2024-10-05 15:31", tz="UTC")
-
-    def test_todays_bar_stays_incomplete_through_a_repeated_midnight(self, lib):
-        """Havana's midnight happens twice.  Today's bar carries the first
-        stamp, so a cutoff that follows the clock into the second hour would
-        admit a bar that is still updating."""
-        tz = ZoneInfo("America/Havana")
-        first_midnight = pd.Timestamp("2024-11-03 04:00", tz="UTC").tz_convert(tz)
-        second_hour = pd.Timestamp("2024-11-03 05:30", tz="UTC").tz_convert(tz)
-        cache = _make_cache(lib, get_tz=lambda _: tz)
-
-        with patch(
-            "arctic_incr_cache.cache.pd.Timestamp.now",
-            side_effect=lambda _tz: second_hour,
-        ):
-            assert cache._incomplete_threshold(tz) == first_midnight
-
-
-# ── intraday ─────────────────────────────────────────────────────
-
-
-class TestIntraday:
-    def test_a_short_session_widens_the_read_instead_of_refetching(self, lib):
-        """The read window is elapsed time and a session is a fraction of a
-        day, so an ask spanning several sessions comes up short against a
-        store holding every bar of it.  Without the widened re-read that is a
-        full-window fetch on every read, forever."""
-        sessions = _sessions(15, 240)
-        lib.has_symbol.return_value = True
-        lib.read.side_effect = _windowed_read(sessions)
-
-        cache = _make_cache(lib, bar_minutes=1)
-        result = cache.get("S", end=sessions.index[-1].to_pydatetime(), count=1950)
-
-        assert len(result) == 1950
-        cache._fetch.assert_not_called()  # type: ignore[union-attr]
-
-    def test_a_failed_widening_keeps_the_rows_already_read(self, lib):
-        """The widened read is speculative, and ``_read`` reports an error as
-        an empty frame — which, taken at face value, turns a live cache into
-        a miss."""
-        sessions = _sessions(15, 240)
-        windowed, reads = _windowed_read(sessions), []
-
-        def flaky(symbol, date_range):
-            reads.append(date_range)
-            if len(reads) > 1:
-                raise RuntimeError("segment unavailable")
-            return windowed(symbol, date_range)
-
-        lib.has_symbol.return_value = True
-        lib.read.side_effect = flaky
-
-        cache = _make_cache(lib, bar_minutes=1)
-        result = cache.get("S", end=sessions.index[-1].to_pydatetime(), count=1950)
-
-        assert len(reads) == 2  # the widening was attempted
-        assert not result.empty  # and what the first read found still serves
-
-    def test_gap_count_uses_minute_resolution(self, lib):
-        cached = _intraday_df("2024-01-15 03:40", 500)  # ends at 11:59
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = cached
-
-        new = _intraday_df("2024-01-15 11:59", 212)
-        cache = _make_cache(lib, new, bar_minutes=1, default_count=1950)
-        end = datetime.datetime(2024, 1, 15, 15, 30, tzinfo=_UTC)
-        result = cache.get("S", end=end, count=500)
-
-        assert not result.empty
-        fetch_mock: MagicMock = cache._fetch  # type: ignore[assignment]
-        _, _, call_count = fetch_mock.call_args[0]
-        assert call_count == 212
-
-    def test_end_none_floors_to_bar_boundary_for_freshness(self, lib):
-        lib.has_symbol.return_value = True
-        cached = pd.DataFrame(
-            {"price": [1]},
-            index=pd.DatetimeIndex([pd.Timestamp("2024-01-15 10:30", tz=_UTC)]),
-        )
-        lib.read.return_value.data = cached
-
-        cache = _make_cache(lib, bar_minutes=1, default_count=390)
-        now = pd.Timestamp("2024-01-15 10:31:05", tz=_UTC)
-
-        def _now(tz=None):
-            return now.tz_convert(tz) if tz else now.tz_localize(None)
-
-        with patch("arctic_incr_cache.cache.pd.Timestamp.now", side_effect=_now):
-            result = cache.get("S", end=None, count=1)
-
-        assert len(result) == 1
-        cache._fetch.assert_not_called()  # type: ignore[union-attr]
-
-    def test_intraday_read_window_uses_calendar_days(self, lib):
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = pd.DataFrame()
-
-        cache = _make_cache(lib, bar_minutes=1, default_count=390)
-        end = datetime.datetime(2024, 1, 15, 9, 30, tzinfo=_UTC)
-        cache.get("S", end=end, count=390)
-
-        start_ts, end_ts = lib.read.call_args.kwargs["date_range"]
-        assert end_ts == pd.Timestamp(end)
-        assert start_ts <= pd.Timestamp("2024-01-11 09:30", tz=_UTC)
-
-
-# ── normalize ────────────────────────────────────────────────────
-
-
-class TestNormalize:
-    def test_naive_raises(self):
-        from arctic_incr_cache.cache import _normalize
-
-        df = pd.DataFrame(
-            {"v": [1]},
-            index=pd.DatetimeIndex([pd.Timestamp("2024-01-15 12:00")]),
-        )
+    def test_a_frame_without_an_aware_index_raises(self, make, index):
         with pytest.raises(ValueError, match="tz-aware"):
-            _normalize(df, tz=_NY)
-
-    def test_non_datetime_index_raises(self):
-        """A non-``DatetimeIndex`` carries no tz to check, so it must not
-        slip past the gate — an object index of naive stamps is the case
-        that would otherwise reach an ArcticDB write untouched."""
-        from arctic_incr_cache.cache import _normalize
-
-        with pytest.raises(ValueError, match="tz-aware"):
-            _normalize(pd.DataFrame({"v": [1, 2]}), tz=_NY)
-
-        naive_objects = pd.DataFrame(
-            {"v": [1]},
-            index=pd.Index([pd.Timestamp("2024-01-15 12:00")], dtype=object),
-        )
-        with pytest.raises(ValueError, match="tz-aware"):
-            _normalize(naive_objects, tz=_NY)
-
-    def test_aware_converted_to_target_tz(self):
-        from arctic_incr_cache.cache import _normalize
-
-        df = pd.DataFrame(
-            {"v": [1]},
-            index=pd.DatetimeIndex([pd.Timestamp("2024-01-15", tz="UTC")]),
-        )
-        result = _normalize(df, tz=_NY)
-        assert str(pd.DatetimeIndex(result.index).tz) == "America/New_York"
-        assert result.index[0] == pd.Timestamp("2024-01-14 19:00", tz=_NY)
-
-    def test_deduplicates_keeping_last(self):
-        from arctic_incr_cache.cache import _normalize
-
-        dates = [datetime.date(2024, 1, i) for i in [1, 2, 2, 3]]
-        df = pd.DataFrame(
-            {"v": [10, 20, 25, 30]},
-            index=pd.DatetimeIndex(dates).tz_localize(_UTC),
-        )
-        result = _normalize(df, tz=_UTC)
-        assert not result.index.has_duplicates
-        assert result.loc[pd.Timestamp("2024-01-02", tz=_UTC), "v"] == 25
-
-    def test_empty_passthrough(self):
-        from arctic_incr_cache.cache import _normalize
-
-        result = _normalize(pd.DataFrame(), tz=_UTC)
-        assert result.empty
-
-
-# ── trim ─────────────────────────────────────────────────────────
-
-
-class TestTrim:
-    def test_limits_by_count(self):
-        from arctic_incr_cache.cache import _trim
-
-        df = _daily_df("2024-01-01", 20)
-        result = _trim(df, pd.Timestamp("2024-01-20", tz=_UTC), 5)
-        assert len(result) == 5
-        assert result.index[-1] == pd.Timestamp("2024-01-20", tz=_UTC)
-
-    def test_filters_by_end_ts(self):
-        from arctic_incr_cache.cache import _trim
-
-        df = _daily_df("2024-01-01", 20)
-        result = _trim(df, pd.Timestamp("2024-01-10", tz=_UTC), 1000)
-        assert len(result) == 10
-        assert result.index[-1] == pd.Timestamp("2024-01-10", tz=_UTC)
-
-    def test_empty_passthrough(self):
-        from arctic_incr_cache.cache import _trim
-
-        result = _trim(pd.DataFrame(), pd.Timestamp("2024-01-10"), 10)
-        assert result.empty
-
-    def test_the_result_does_not_pin_the_frame_it_came_from(self):
-        """A tail is a view.  This one is what the result cache holds, so a
-        hundred rows would keep the whole window they were cut from alive."""
-        from arctic_incr_cache.cache import _trim
-
-        window = _intraday_df("2024-01-01 09:30", 10_000)
-        result = _trim(window, window.index[-1], 100)
-
-        held = np.asarray(result["price"])
-        assert held.base is None or held.base.nbytes <= held.nbytes
-
-
-# ── end_ts ───────────────────────────────────────────────────────
-
-
-class TestResolveEnd:
-    def test_date_becomes_end_of_day(self):
-        cache = _make_cache(MagicMock())
-        result = cache._resolve_end(datetime.date(2024, 1, 15), tz=_UTC)
-        assert result == pd.Timestamp("2024-01-15 23:59:59.999999", tz=_UTC)
-
-    def test_date_end_takes_the_last_instant_of_a_stretched_day(self):
-        """Cairo ends DST at midnight, so its last hour happens twice.  End of
-        day is the second one — the first drops an hour of bars."""
-        tz = ZoneInfo("Africa/Cairo")
-        cache = _make_cache(MagicMock(), get_tz=lambda _: tz)
-
-        end = cache._resolve_end(datetime.date(2024, 10, 31), tz)
-
-        assert end == pd.Timestamp("2024-10-31 21:59:59.999999", tz=_UTC)
-
-    def test_naive_datetime_localized_as_local(self):
-        cache = _make_cache(MagicMock())
-        naive = datetime.datetime(2024, 1, 15, 14, 30)
-        result = cache._resolve_end(naive, tz=_UTC)
-        expected = pd.Timestamp(naive.astimezone()).tz_convert(_UTC)
-        assert result == expected
-
-    def test_naive_pd_timestamp_localized_as_local(self):
-        cache = _make_cache(MagicMock())
-        naive_ts = pd.Timestamp("2024-01-15 14:30")
-        result = cache._resolve_end(naive_ts, tz=_UTC)
-        expected = pd.Timestamp(naive_ts.to_pydatetime().astimezone()).tz_convert(_UTC)
-        assert result == expected
-
-    def test_aware_datetime_converted(self):
-        cache = _make_cache(MagicMock())
-        aware = datetime.datetime(2024, 1, 15, 14, 30, tzinfo=_NY)
-        result = cache._resolve_end(aware, tz=_UTC)
-        assert result == pd.Timestamp("2024-01-15 14:30:00", tz=_NY).tz_convert(_UTC)
-
-    def test_none_defaults_to_now(self):
-        cache = _make_cache(MagicMock())
-        result = cache._resolve_end(None, tz=_UTC)
-        assert result.date() == pd.Timestamp.now(_UTC).date()
-
-
-# ── write locking ────────────────────────────────────────────────
-
-
-class TestWriteLock:
-    def test_same_symbol_same_lock(self):
-        cache = _make_cache(MagicMock())
-        a = cache._lock_for("S1")
-        b = cache._lock_for("S1")
-        assert a is b
-
-    def test_different_symbols_different_locks(self):
-        cache = _make_cache(MagicMock())
-        a = cache._lock_for("A")
-        b = cache._lock_for("B")
-        assert a is not b
-
-
-# ── mid-series continuity ────────────────────────────────────────
-
-
-def _holey_df():
-    """10 daily bars spanning Jan 1–14 with Jan 5–8 missing."""
-    return pd.concat(
-        [
-            _daily_df("2024-01-01", 4),
-            _daily_df("2024-01-09", 6, value_start=300),
-        ]
-    )
-
-
-class TestContinuity:
-    """Delivered-window continuity: the ``is_holey`` hook."""
-
-    def test_disabled_by_default(self, lib):
-        """No ``is_holey`` → holey cache served as-is, no re-fetch."""
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = _holey_df()
-
-        cache = _make_cache(lib)
-        result = cache.get("S", end=datetime.date(2024, 1, 14), count=10)
-
-        cache._fetch.assert_not_called()  # type: ignore[union-attr]
-        assert len(result) == 10
-
-    def test_short_frames_never_reach_the_hook(self):
-        """Under 2 bars there is no interior to miss.  Hooks index
-        ``df.index[0]`` on the strength of this, so it is a contract."""
-
-        def boom(*_):
-            raise AssertionError("hook called on a frame it was promised not to")
-
-        cache = _make_cache(MagicMock(), is_holey=boom)
-
-        assert not cache._has_hole("S", pd.DataFrame())
-        assert not cache._has_hole("S", _daily_df("2024-01-01", 1))
-
-    def test_slack_is_the_hooks_business(self, lib):
-        """Same 4 missing days, a hook that tolerates 5 → written.
-
-        The cache holds no tolerance of its own; the verdict is the hook's.
-        """
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = _daily_df("2024-01-09", 6)  # short, clean
-
-        cache = _make_cache(
-            lib,
-            _holey_df(),  # 4 days missing
-            is_holey=lambda _, df: len(df) < _span_days(df) - 5,
-            spawn=lambda fn: fn(),
-        )
-        cache.get("S", end=datetime.date(2024, 1, 14), count=10)
-
-        lib.update.assert_called_once()  # tolerated, so stored
-
-
-class TestWriteGuard:
-    """A holey frame is never written.
-
-    `update` replaces the frame's whole span, so writing one deletes cached
-    rows in its gaps — and storing it would only have the next read fetch the
-    window again.  The frame still reaches the caller: refusing a write never
-    drops data.
-    """
-
-    def test_refuses_backfill_of_a_short_window(self, lib):
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = _daily_df("2024-01-09", 6)  # clean tail
-
-        cache = _make_cache(lib, _holey_df(), is_holey=_gapless)
-        result = cache.get("S", end=datetime.date(2024, 1, 14), count=10)
-
-        cache._fetch.assert_called_once()  # type: ignore[union-attr]
-        assert len(result) == 10  # source view still served
-        lib.update.assert_not_called()
-
-    def test_refuses_hole_outside_the_delivered_window(self, lib):
-        """The guard checks the frame being written, not the window being
-        served: a source over-returning holey history must not be stored just
-        because the slice the caller asked for came back clean.
-        """
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = pd.DataFrame()
-        older = pd.concat(
-            [
-                _daily_df("2024-01-01", 2),
-                _daily_df("2024-01-07", 2, value_start=200),  # Jan 3-6 missing
-            ]
-        )
-        delivered = _daily_df("2024-01-09", 6, value_start=300)
-        cache = _make_cache(lib, pd.concat([older, delivered]), is_holey=_gapless)
-        result = cache.get("S", end=datetime.date(2024, 1, 14), count=6)
-
-        assert len(result) == 6  # the delivered window itself is clean
-        lib.update.assert_not_called()
-
-    def test_a_refused_backfill_still_floors_on_depth(self, lib):
-        """Four rows against a ten-bar ask is a statement about depth, and it
-        stays true whether or not the write policy accepts the frame.
-
-        This is also what terminates the branch: a refused write leaves the
-        window short, so without the floor the next read would put the
-        identical question to the source.  The floor's ladder still expires
-        and re-probes, so a source that deepens is found again.
-        """
-        lib.has_symbol.return_value = True
-        lib.read.return_value.data = _daily_df("2024-01-05", 6)  # Jan 5-10
-
-        holey = pd.concat(
-            [
-                _daily_df("2024-01-05", 2),
-                _daily_df("2024-01-09", 2, value_start=200),  # Jan 7-8 missing
-            ]
-        )
-        cache = _make_cache(lib, holey, is_holey=_gapless)
-        cache.get("S", end=datetime.date(2024, 1, 10), count=10)
-        cache.get("S", end=datetime.date(2024, 1, 10), count=10)
-
-        assert cache._floor  # depth recorded from the oldest bar offered
-        cache._fetch.assert_called_once()  # type: ignore[union-attr]
-
-    def test_the_bar_on_the_threshold_is_incomplete(self, lib):
-        """The cutoff is strict: a bar landing exactly on the threshold may
-        still be updating, so the write path drops it."""
-        cache = _make_cache(lib, bar_minutes=1, spawn=lambda fn: fn())
-        threshold = pd.Timestamp("2024-01-15 10:30", tz=_UTC)
-        cache._incomplete_threshold = lambda *_: threshold  # type: ignore[method-assign]
-
-        cache._store("S", _intraday_df("2024-01-15 10:28", 4))  # 10:28..10:31
-
-        stored = lib.update.call_args[0][1]
-        assert stored.index[-1] == pd.Timestamp("2024-01-15 10:29", tz=_UTC)
-
-
-# ── invariant ────────────────────────────────────────────────────
-
-
-def _days(offsets, value_start=100):
-    """Daily frame at 2024-01-01 plus each offset."""
-    base = pd.Timestamp("2024-01-01", tz=_UTC)
-    idx = pd.DatetimeIndex([base + pd.Timedelta(days=d) for d in sorted(offsets)])
-    return pd.DataFrame(
-        {"value": range(value_start, value_start + len(idx))}, index=idx
-    )
-
-
-def _punch(days, rng):
-    """Drop an interior run of days, opening a hole."""
-    if len(days) < 4 or rng.random() < 0.4:
-        return days
-    start = rng.randrange(1, len(days) - 2)
-    return days[:start] + days[start + rng.randrange(1, min(5, len(days) - start)) :]
-
-
-class TestStoreInvariant:
-    """No path may write a frame with a hole — `update` replaces its whole
-    span, so doing so deletes cached rows.  Random shapes cover the branch
-    interactions the targeted tests reach one at a time."""
-
-    def test_no_holey_frame_is_ever_written(self):
-        for seed in range(300):
-            rng = random.Random(seed)
-            cached = _punch(
-                list(range(rng.randrange(0, 8), rng.randrange(10, 30))), rng
-            )
-            fetched = _punch(
-                list(range(rng.randrange(0, 12), rng.randrange(12, 40))), rng
-            )
-            if rng.random() < 0.2:
-                fetched = []  # upstream returns nothing
-            elif rng.random() < 0.25 and len(fetched) > 3:
-                fetched = fetched[3:]  # upstream skips the cached tail
-
-            lib = MagicMock()
-            lib.has_symbol.return_value = bool(cached)
-            lib.read.return_value.data = _days(cached) if cached else pd.DataFrame()
-            cache = _make_cache(
-                lib,
-                _days(fetched, value_start=900) if fetched else pd.DataFrame(),
-                is_holey=_gapless,
-                spawn=lambda fn: fn(),  # write synchronously so we can inspect
-            )
-            cache.get(
-                "S",
-                end=datetime.date(2024, 1, 1)
-                + datetime.timedelta(rng.randrange(5, 45)),
-                count=rng.randrange(3, 20),
+            make(lambda *_: pd.DataFrame({"c": [1.0, 2.0, 3.0]}, index=index)).get(
+                "S", D(2024, 3, 1), D(2024, 3, 29)
             )
 
-            for call in lib.update.call_args_list:
-                stored = call[0][1]
-                assert len(stored) < 2 or not _gapless(None, stored), (
-                    f"seed {seed} wrote {stored.index[0].date()}.."
-                    f"{stored.index[-1].date()} with {len(stored)} rows"
-                )
+
+class TestTime:
+    def test_a_frame_in_another_zone_is_converted_sorted_and_deduplicated(
+        self, make, lib
+    ):
+        index = days("2024-03-01", "2024-03-06").tz_convert("UTC")[[2, 0, 1, 1]]
+        frame = pd.DataFrame({"c": [3.0, 1.0, 9.0, 2.0]}, index=index.rename("t"))
+
+        got = make(lambda *_: frame).get("S", D(2024, 3, 1), D(2024, 3, 5))
+
+        assert list(got["c"]) == [1.0, 2.0, 3.0]
+        assert str(got.index.tz) == str(lib.read("S").data.index.tz) == str(NY)
+
+    def test_an_intraday_date_end_reaches_the_end_of_that_day(self, make):
+        index = pd.date_range("2024-03-01", "2024-03-03", freq="5min", tz=NY)
+
+        got = make(Source(index), bar_minutes=5).get("S", D(2024, 3, 1), D(2024, 3, 1))
+
+        assert got.index[0] == index[0]
+        assert got.index[-1] == pd.Timestamp("2024-03-01 23:55", tz=NY)
+
+    def test_a_naive_datetime_is_local_time(self, make):
+        index = pd.date_range("2024-03-01", "2024-03-02", freq="5min", tz=NY)
+        local = index[100].to_pydatetime().astimezone().replace(tzinfo=None)
+
+        got = make(Source(index), bar_minutes=5).get("S", local, local)
+
+        assert list(got.index) == [index[100]]
+
+    def test_one_session_across_a_clock_change(self, make):
+        """Spring forward: the session the consumers read is an hour shorter."""
+        index = pd.date_range("2024-03-09 20:00", "2024-03-10 19:59", freq="min", tz=NY)
+        source = Source(index)
+        cache = make(source, bar_minutes=1)
+
+        cache.get("S", index[0], index[-1])
+        got = cache.get("S", index[0], index[-1])
+
+        assert len(got) == 23 * 60 and len(source.asked()) == 1

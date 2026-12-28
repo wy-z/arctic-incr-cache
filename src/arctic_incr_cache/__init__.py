@@ -1,4 +1,4 @@
-"""ArcticDB-backed time series cache with incremental updates."""
+"""ArcticDB-backed time series cache that records what its source has answered."""
 
 from .cache import IncrCache
 
