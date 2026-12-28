@@ -1,6 +1,6 @@
 [project]
 name = "arctic-incr-cache"
-version = "0.2.0"
+version = "0.2.1"
 description = "ArcticDB-backed time series cache that records what its source has answered and asks only for the rest."
 readme = "README.md"
 requires-python = ">=3.12"
